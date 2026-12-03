@@ -24,6 +24,7 @@ type Config struct {
 	ProjectID  string
 	Timeout    time.Duration
 	HTTPClient *http.Client
+	WS         WebSocketConn
 }
 
 func (c *Config) Validate() error {
