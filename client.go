@@ -30,6 +30,22 @@ func (c *Client) GetSession(sessionID string) *Session {
 	return newSession(c, sessionID)
 }
 
+func (c *Client) CreateSession(ctx context.Context, options ...InitChatOptions) (*Session, error) {
+	return c.InitChat(ctx, options...)
+}
+
+func (c *Client) ChatInit(ctx context.Context, sessionID string) (*Session, error) {
+	return c.LoadChat(ctx, sessionID)
+}
+
+func (c *Client) GetSessionHistory(ctx context.Context, sessionID string) (*SessionData, error) {
+	return c.GetSession(sessionID).GetHistory(ctx)
+}
+
+func (c *Client) GetSessionMessages(ctx context.Context, sessionID string) ([]ChatMessage, error) {
+	return c.GetSession(sessionID).GetMessages(ctx)
+}
+
 func (c *Client) InitChat(ctx context.Context, options ...InitChatOptions) (*Session, error) {
 	var opt InitChatOptions
 	if len(options) > 0 {

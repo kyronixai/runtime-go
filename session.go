@@ -52,6 +52,12 @@ func (s *Session) Send(ctx context.Context, input string, agent ...string) (*Run
 	})
 }
 
+func (s *Session) SendWithOptions(ctx context.Context, input string, options RunOptions) (*RunResponse, error) {
+	options.Input = input
+	options.SessionID = s.id
+	return s.client.Run(ctx, options)
+}
+
 func (s *Session) GetHistory(ctx context.Context) (*SessionData, error) {
 	var data SessionData
 	path := fmt.Sprintf("/api/sessions/%s", s.id)
@@ -59,4 +65,12 @@ func (s *Session) GetHistory(ctx context.Context) (*SessionData, error) {
 		return nil, err
 	}
 	return &data, nil
+}
+
+func (s *Session) GetMessages(ctx context.Context) ([]ChatMessage, error) {
+	history, err := s.GetHistory(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return history.Chat, nil
 }

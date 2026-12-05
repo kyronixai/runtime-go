@@ -158,3 +158,64 @@ func TestClientStreamSSE(t *testing.T) {
 		t.Errorf("unexpected stream result: %+v", res)
 	}
 }
+
+func TestSessionHistoryAndParityMethods(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/init-chat":
+			_ = json.NewEncoder(w).Encode(InitChatResponse{SessionID: "sess_p1", Agent: "coding", Status: "ready"})
+		case "/api/chat-init":
+			_ = json.NewEncoder(w).Encode(ChatInitResponse{SessionID: "sess_p1", Agent: "coding", Status: "ready"})
+		case "/api/sessions/sess_p1":
+			_ = json.NewEncoder(w).Encode(SessionData{
+				ID:        "sess_p1",
+				AgentSlug: "coding",
+				Chat: []ChatMessage{
+					{Role: "user", Content: "hi"},
+					{Role: "assistant", Content: "hello"},
+				},
+			})
+		case "/api/agents/research":
+			_ = json.NewEncoder(w).Encode(RunResponse{Response: "ok", SessionID: "sess_p1"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewClient(Config{
+		APIKey:     "test_key",
+		BaseURL:    server.URL,
+		HTTPClient: server.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewClient failed: %v", err)
+	}
+
+	ctx := context.Background()
+	sess, err := client.CreateSession(ctx, InitChatOptions{Agent: "coding"})
+	if err != nil || sess.ID() != "sess_p1" {
+		t.Fatalf("CreateSession failed: sess=%v err=%v", sess, err)
+	}
+
+	loaded, err := client.ChatInit(ctx, "sess_p1")
+	if err != nil || loaded.ID() != "sess_p1" {
+		t.Fatalf("ChatInit failed: loaded=%v err=%v", loaded, err)
+	}
+
+	msgs, err := client.GetSessionMessages(ctx, "sess_p1")
+	if err != nil || len(msgs) != 2 || msgs[1].Content != "hello" {
+		t.Fatalf("GetSessionMessages failed: msgs=%+v err=%v", msgs, err)
+	}
+
+	hist, err := client.GetSessionHistory(ctx, "sess_p1")
+	if err != nil || hist.ID != "sess_p1" {
+		t.Fatalf("GetSessionHistory failed: hist=%+v err=%v", hist, err)
+	}
+
+	resp, err := sess.SendWithOptions(ctx, "ping", RunOptions{Agent: "research", Model: "openai/gpt-oss-20b"})
+	if err != nil || resp.Response != "ok" {
+		t.Fatalf("SendWithOptions failed: resp=%+v err=%v", resp, err)
+	}
+}
