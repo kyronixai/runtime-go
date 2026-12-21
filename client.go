@@ -3,10 +3,14 @@ package runtime
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -253,7 +257,59 @@ func (c *Client) Session(id string) *Session {
 	return newSession(c, id)
 }
 
+func newTurnID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func isRetryableStatus(code int) bool {
+	return code == http.StatusTooManyRequests || code == http.StatusServiceUnavailable
+}
+
+func (c *Client) retryDelay(attempt int, retryAfterHeader string) time.Duration {
+	maxBackoff := c.config.MaxRetryBackoff
+	if maxBackoff <= 0 {
+		maxBackoff = DefaultMaxRetryBackoff
+	}
+	if raw := strings.TrimSpace(retryAfterHeader); raw != "" {
+		if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
+			d := time.Duration(secs) * time.Second
+			if d > maxBackoff {
+				d = maxBackoff
+			}
+			return d
+		}
+	}
+	base := 200 * time.Millisecond
+	for i := 0; i < attempt; i++ {
+		base *= 2
+		if base >= maxBackoff {
+			base = maxBackoff
+			break
+		}
+	}
+	jitterMax := int64(base/4) + 1
+	if n, err := rand.Int(rand.Reader, big.NewInt(jitterMax)); err == nil {
+		d := base + time.Duration(n.Int64())
+		if d > maxBackoff {
+			return maxBackoff
+		}
+		return d
+	}
+	return base
+}
+
 func (c *Client) post(ctx context.Context, path string, body any, target any, timeout time.Duration) error {
+	turnID := newTurnID()
+	if m, ok := body.(map[string]any); ok {
+		if existing, has := m["turnId"].(string); has && existing != "" {
+			turnID = existing
+		} else {
+			m["turnId"] = turnID
+		}
+	}
+
 	jsonBytes, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -265,28 +321,51 @@ func (c *Client) post(ctx context.Context, path string, body any, target any, ti
 		defer cancel()
 	}
 
+	maxAttempts := c.config.MaxRetries
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxRetries
+	}
 	url := strings.TrimRight(c.config.BaseURL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
-	if err != nil {
-		return err
-	}
 
-	req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", UserAgent)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
+		if err != nil {
+			return err
+		}
 
-	resp, err := c.config.HTTPClient.Do(req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
+		req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", turnID)
+		req.Header.Set("User-Agent", UserAgent)
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return c.handleErrorResponse(resp)
-	}
+		resp, err := c.config.HTTPClient.Do(req)
+		if err != nil {
+			return err
+		}
 
-	if target != nil {
-		return json.NewDecoder(resp.Body).Decode(target)
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			defer resp.Body.Close()
+			if target != nil {
+				return json.NewDecoder(resp.Body).Decode(target)
+			}
+			return nil
+		}
+
+		retryAfter := resp.Header.Get("Retry-After")
+		retErr := c.handleErrorResponse(resp)
+		_ = resp.Body.Close()
+
+		if !isRetryableStatus(resp.StatusCode) || attempt+1 >= maxAttempts {
+			return retErr
+		}
+
+		timer := time.NewTimer(c.retryDelay(attempt, retryAfter))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return nil
 }
@@ -319,6 +398,15 @@ func (c *Client) get(ctx context.Context, path string, target any) error {
 }
 
 func (c *Client) stream(ctx context.Context, path string, body any, onChunk func(token string) error, timeout time.Duration) (*RunResponse, error) {
+	turnID := newTurnID()
+	if m, ok := body.(map[string]any); ok {
+		if existing, has := m["turnId"].(string); has && existing != "" {
+			turnID = existing
+		} else {
+			m["turnId"] = turnID
+		}
+	}
+
 	jsonBytes, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -330,28 +418,52 @@ func (c *Client) stream(ctx context.Context, path string, body any, onChunk func
 		defer cancel()
 	}
 
+	maxAttempts := c.config.MaxRetries
+	if maxAttempts <= 0 {
+		maxAttempts = DefaultMaxRetries
+	}
 	url := strings.TrimRight(c.config.BaseURL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
-	if err != nil {
-		return nil, err
+
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(jsonBytes))
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Idempotency-Key", turnID)
+		req.Header.Set("User-Agent", UserAgent)
+
+		resp, err := c.config.HTTPClient.Do(req)
+		if err != nil {
+			return nil, err
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			defer resp.Body.Close()
+			// Never retry once the SSE response has started streaming.
+			return parseSSEStream(resp.Body, onChunk)
+		}
+
+		retryAfter := resp.Header.Get("Retry-After")
+		retErr := c.handleErrorResponse(resp)
+		_ = resp.Body.Close()
+
+		if !isRetryableStatus(resp.StatusCode) || attempt+1 >= maxAttempts {
+			return nil, retErr
+		}
+
+		timer := time.NewTimer(c.retryDelay(attempt, retryAfter))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
 	}
-
-	req.Header.Set("Authorization", "Bearer "+c.config.APIKey)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "text/event-stream")
-	req.Header.Set("User-Agent", UserAgent)
-
-	resp, err := c.config.HTTPClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, c.handleErrorResponse(resp)
-	}
-
-	return parseSSEStream(resp.Body, onChunk)
+	return nil, nil
 }
 
 func (c *Client) handleErrorResponse(resp *http.Response) error {
