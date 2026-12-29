@@ -109,13 +109,16 @@ func (c *Client) CloseChat(ctx context.Context, sessionID string) (*CloseChatRes
 func (c *Client) Run(ctx context.Context, options RunOptions) (*RunResponse, error) {
 	if options.CustomAgentID != "" {
 		return c.RunCustomAgent(ctx, RunCustomAgentOptions{
-			AgentID:   options.CustomAgentID,
-			Input:     options.Input,
-			ProjectID: options.ProjectID,
-			SessionID: options.SessionID,
-			Provider:  options.Provider,
-			Model:     options.Model,
-			Timeout:   options.Timeout,
+			AgentID:              options.CustomAgentID,
+			Input:                options.Input,
+			ProjectID:            options.ProjectID,
+			SessionID:            options.SessionID,
+			Provider:             options.Provider,
+			Model:                options.Model,
+			ResponseType:         options.ResponseType,
+			ToolFormat:           options.ToolFormat,
+			SystemPromptOverride: options.SystemPromptOverride,
+			Timeout:              options.Timeout,
 		})
 	}
 
@@ -171,6 +174,15 @@ func (c *Client) RunCustomAgent(ctx context.Context, options RunCustomAgentOptio
 	}
 	if options.Model != "" {
 		body["model"] = options.Model
+	}
+	if options.ResponseType != "" {
+		body["responseType"] = options.ResponseType
+	}
+	if options.ToolFormat != "" {
+		body["toolFormat"] = options.ToolFormat
+	}
+	if options.SystemPromptOverride != "" {
+		body["systemPromptOverride"] = options.SystemPromptOverride
 	}
 
 	var res RunResponse
@@ -240,6 +252,15 @@ func (c *Client) StreamCustomAgent(ctx context.Context, options StreamOptions) (
 	}
 	if options.Model != "" {
 		body["model"] = options.Model
+	}
+	if options.ResponseType != "" {
+		body["responseType"] = options.ResponseType
+	}
+	if options.ToolFormat != "" {
+		body["toolFormat"] = options.ToolFormat
+	}
+	if options.SystemPromptOverride != "" {
+		body["systemPromptOverride"] = options.SystemPromptOverride
 	}
 
 	return c.stream(ctx, "/api/customagents/run", body, options.OnChunk, options.Timeout)
